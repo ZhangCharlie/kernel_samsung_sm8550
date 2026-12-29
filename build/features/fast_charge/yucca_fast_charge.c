@@ -7,10 +7,10 @@
  *      - Separates BAT/SUB_BAT, WPC, CHG/DCHG IC (including CHG_ADC source=3 where routed),
  *        USB, and BLKT channels cleanly.
  *      - Full Power (mode=2): clamps temps > 29.0 C to 29.0 C (cold <29 C untouched),
- *        holds IC relief flat to 56.0 C before ramping smoothly to 59.0 C.
+ *        holds IC relief flat to 56.0 C before ramping smoothly to 62.0 C.
  *      - Balanced (mode=1): smooth cliff-free relief (-6.0 C BAT/WPC, -8.0 C LRP, -12.0 C IC).
  *      - Independent safety cutoffs: BAT/LRP (user hard_limit, hyst 2.5 C),
- *        CHG/DCHG IC (59.0 C, hyst 5.0 C), USB (47.0 C, hyst 3.0 C, never spoofed),
+ *        CHG/DCHG IC (62.0 C, hyst 5.0 C), USB (47.0 C, hyst 3.0 C, never spoofed),
  *        WPC (min(hard_limit+4.0 C, 52.0 C), hyst 3.0 C).
  *   2. kprobe on sec_bat_store_attrs():
  *      - "lrp": Full Power 29.0 C clamp / Balanced -8.0 C smooth relief + hard_limit.
@@ -20,7 +20,7 @@
  *      - Wired DCFV (VOTER_DC_STEP_CHARGE) float-voltage unlock (prevents early CV).
  *      - Wired FCC (VOTER_CABLE) unlock across BOTH sec_bat_check_dc_step_charging
  *        and sec_bat_get_charging_current_in_power_list (eliminates 3s drop-back & step dips).
- *      - Single wide-hysteresis IC safety cushion at 57.0 C (82%, recovers <=50.0 C after 60s
+ *      - Single wide-hysteresis IC safety cushion at 56.0 C (82%, recovers <=50.0 C after 60s
  *        dwell ONLY when cap is actively limiting current and battery is below CV, avoiding
  *        pca9481 ADJUST_CC drop-and-ramp dips).
  *      - VOTER_SIOP bypass, Full-mode VOTER_STEP_CHARGE & thermal voter safety net.
@@ -114,7 +114,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: 59.0 C (matches Samsung DTS), hyst 5.0 C, with 57.0 C 82% cushion.
+ *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, with 56.0 C 82% cushion.
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -127,13 +127,13 @@
 #define YUCCA_FC_BAL_LRP_OFFSET  80   /* -8.0 C Balanced LRP relief */
 #define YUCCA_FC_BAL_IC_OFFSET   120  /* -12.0 C Balanced CHG/DCHG IC relief */
 #define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C Balanced BAT taper ceiling */
-#define YUCCA_FC_IC_HARD_LIMIT_BAL  590 /* 59.0 C Balanced CHG/DCHG IC limit */
-#define YUCCA_FC_IC_HARD_LIMIT_FULL 590 /* 59.0 C Full Power CHG/DCHG IC limit (matches Samsung DTS) */
+#define YUCCA_FC_IC_HARD_LIMIT_BAL  620 /* 62.0 C Balanced CHG/DCHG IC limit (raised from 59.0 C) */
+#define YUCCA_FC_IC_HARD_LIMIT_FULL 620 /* 62.0 C Full Power CHG/DCHG IC limit (raised from 59.0 C DTS) */
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
 #define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief below 57.5 C */
-#define YUCCA_FC_IC_GOV_DOWN_C   570   /* 57.0 C: engage single protective IC current cushion (Full & Balanced) */
-#define YUCCA_FC_IC_GOV_UP_C     500   /* 50.0 C: 7.0 C hysteresis recovery, avoid re-engage loop */
+#define YUCCA_FC_IC_GOV_DOWN_C   560   /* 56.0 C: smooth cushion from 56.0 C, 6.0 C below hard limit (Full & Balanced) */
+#define YUCCA_FC_IC_GOV_UP_C     500   /* 50.0 C: 6.0 C hysteresis recovery, avoid re-engage loop */
 #define YUCCA_FC_IC_GOV_EMERG_C  580   /* 58.0 C: bypass dwell hold for emergency step-down */
 #define YUCCA_FC_IC_GOV_CAP_PCT  82    /* 82% current (~33% less I^2R IC heat) */
 #define YUCCA_FC_IC_GOV_HOLD_MS  60000 /* 60s min dwell to keep charging curve flat */
@@ -1202,9 +1202,9 @@ static int yucca_fc_lift_dc_step_ma_v3(int value_ma, int mode, bool tripped,
 }
 
 /*
- * Single wide-hysteresis IC thermal safety cushion (57.0 C down / 50.0 C up, 60s dwell).
+ * Single wide-hysteresis IC thermal safety cushion (56.0 C down / 50.0 C up, 60s dwell).
  * Keeps normal 45W charging flat while trimming IC I^2R heat (~33% reduction) before
- * the 59.0 C hard cutoff. Covers Step-0 (e.g. 9340 mA) as well as lifted steps, while
+ * the 62.0 C hard cutoff. Covers Step-0 (e.g. 9340 mA) as well as lifted steps, while
  * never reducing final CV trickle (<2800 mA).
  */
 static int yucca_fc_apply_ic_governor_tier_ma(int target_ma, int tier)
