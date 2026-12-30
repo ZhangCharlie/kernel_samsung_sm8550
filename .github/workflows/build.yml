@@ -1,6 +1,8 @@
 name: Build SM8550 LKM Kernel
 
 on:
+  push:
+    branches: [fix/ic-hard-limit-62c]
   workflow_dispatch:
     inputs:
       create_release:
