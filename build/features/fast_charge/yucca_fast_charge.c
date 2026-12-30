@@ -114,7 +114,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, cushion-only at 62.0 C, no relief trip.
+ *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, cushion-only from 65.0 C, no relief trip.
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -132,9 +132,9 @@
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
 #define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief below 57.5 C */
-#define YUCCA_FC_IC_GOV_DOWN_C   620   /* 62.0 C: cushion engages at hard limit instead of relief trip */
-#define YUCCA_FC_IC_GOV_UP_C     570   /* 57.0 C: 5.0 C hysteresis recovery */
-#define YUCCA_FC_IC_GOV_EMERG_C  620   /* 62.0 C: engage immediately, bypass dwell */
+#define YUCCA_FC_IC_GOV_DOWN_C   650   /* 65.0 C: cushion engages, no relief trip at any IC temp */
+#define YUCCA_FC_IC_GOV_UP_C     600   /* 60.0 C: 5.0 C hysteresis recovery */
+#define YUCCA_FC_IC_GOV_EMERG_C  650   /* 65.0 C: engage immediately, bypass dwell */
 #define YUCCA_FC_IC_GOV_CAP_PCT  70    /* 70% of target: below real ibat so cap actually limits */
 #define YUCCA_FC_IC_GOV_HOLD_MS  60000 /* 60s min dwell to keep charging curve flat */
 #define YUCCA_FC_IC_GOV_STEP_MA  200   /* Quantize cushion current to 200mA */
@@ -1334,7 +1334,7 @@ static int yucca_fc_map_ic_v3(int temp, int mode, bool tripped)
 	if (tripped || temp <= YUCCA_FC_FULL_CLAMP_TEMP)
 		return temp;
 	if (temp >= taper_hi)
-		return taper_hi; /* cushion handles >=62 C; adj never jumps back to real */
+		return taper_hi; /* cushion handles >=65 C; adj never jumps back to real */
 	if (mode == YUCCA_FC_MODE_FULL) {
 		if (temp <= YUCCA_FC_IC_CLAMP_HI_FULL)
 			return YUCCA_FC_FULL_CLAMP_TEMP;
@@ -2563,7 +2563,7 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 			atomic_set(&yucca_fc_last_real_chg, temp);
 		else
 			atomic_set(&yucca_fc_last_real_dchg, temp);
-		/* IC never relief-trips: >=62 C only engages ic_gov cushion.
+		/* IC never relief-trips: >=65 C only engages ic_gov cushion.
 		 * BAT/LRP/WPC/USB channels still trip normally. */
 		tripped = atomic_read(&yucca_fc_trip_mask) != 0;
 		adj = is_charging
