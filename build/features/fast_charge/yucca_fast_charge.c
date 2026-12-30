@@ -1085,8 +1085,8 @@ struct yucca_fc_cfg {
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
-	int pps_offset; /* mV added to PPS request, clamped [0,800], default 800 */
-	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,1000], default 800, 0=off */
+	int pps_offset; /* mV added to PPS request, clamped [0,800], default 0 */
+	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,800], default 0, 0=off */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1723,8 +1723,8 @@ static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
 static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
-static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(800);
-static atomic_t yucca_fc_vin_spoof_mv = ATOMIC_INIT(800);
+static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_vin_spoof_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
