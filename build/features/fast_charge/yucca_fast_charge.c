@@ -1085,7 +1085,7 @@ struct yucca_fc_cfg {
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
-	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 800 */
+	int pps_offset; /* mV added to PPS request, clamped [0,800], default 800 */
 	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,1000], default 800, 0=off */
 };
 
@@ -1172,9 +1172,9 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->dc_fv = yucca_fc_clamp_int(val, YUCCA_FC_DC_FV_CFG_MIN_MV,
 							YUCCA_FC_DC_FV_MAX_MV);
 		} else if (eq - start == 10 && memcmp(str + start, "pps_offset", 10) == 0) {
-			cfg->pps_offset = yucca_fc_clamp_int(val, 0, 1000);
+			cfg->pps_offset = yucca_fc_clamp_int(val, 0, 800);
 		} else if (eq - start == 9 && memcmp(str + start, "vin_spoof", 9) == 0) {
-			cfg->vin_spoof = yucca_fc_clamp_int(val, 0, 1000);
+			cfg->vin_spoof = yucca_fc_clamp_int(val, 0, 800);
 		}
 	}
 }
@@ -3010,31 +3010,39 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 	    !pdata || IS_ERR(pdata))
 		goto out_put;
 
-	/* fg_full_voltage: show reads pdata+0x6fc / pdata+0x6f8=4350 in
-	 * sec-battery.ko, but runtime read gave hi=60 (pdata layout differs),
-	 * so scan pdata for the adjacent (4350, 4420..4500) pair and write
-	 * the second word wherever it actually is. */
+	/* fg_full_voltage: sysfs prints "<full> 4350"; the pair lives in
+	 * battery/pdata but exact offset unverified (0x6f8/0x6fc was CISD
+	 * stats, runtime hi=60). Scan both structs for adjacent
+	 * (4420..4500,4350) or (4350,4420..4500); write only if the
+	 * candidate is unique, else report -count in fg_full_mv. */
 	{
-		int off_found = -1, o;
-		for (o = 0; o <= 0x1000; o += 4) {
-			int a = 0, b = 0;
-			if (copy_from_kernel_nofault(&a, (char *)pdata + o, 4) ||
-			    copy_from_kernel_nofault(&b, (char *)pdata + o + 4, 4))
-				continue;
-			if (a == 4350 && b >= 4420 && b <= YUCCA_FC_DC_FV_MAX_MV) {
-				off_found = o; fg_lo = a; fg_hi = b; break;
+		void *bases[2] = { battery, pdata };
+		int limits[2] = { 0x2000, 0x1000 };
+		void *hit_base = NULL;
+		int hit_off = -1, hit_full_off = -1, hits = 0, bi, o;
+		for (bi = 0; bi < 2; bi++) {
+			for (o = 0; o <= limits[bi]; o += 4) {
+				int a = 0, b = 0;
+				if (copy_from_kernel_nofault(&a, (char *)bases[bi] + o, 4) ||
+				    copy_from_kernel_nofault(&b, (char *)bases[bi] + o + 4, 4))
+					continue;
+				if (a >= 4420 && a <= YUCCA_FC_DC_FV_MAX_MV && b == 4350) {
+					hits++; hit_base = bases[bi]; hit_off = o; hit_full_off = o;
+				} else if (a == 4350 && b >= 4420 && b <= YUCCA_FC_DC_FV_MAX_MV) {
+					hits++; hit_base = bases[bi]; hit_off = o; hit_full_off = o + 4;
+				}
 			}
 		}
-		if (off_found >= 0) {
-			*(int *)((char *)pdata + off_found + 4) = cfg_mv;
+		if (hits == 1) {
+			*(int *)((char *)hit_base + hit_full_off) = cfg_mv;
 			atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
-			pr_info("yucca_fast_charge: fg_full pair at pdata+0x%x\n", off_found);
+			pr_info("yucca_fast_charge: fg_full pair base=%d off=0x%x
+",
+				hit_base == battery ? 0 : 1, hit_off);
 		} else {
-			copy_from_kernel_nofault(&fg_lo, (char *)pdata + 0x6f8, 4);
-			copy_from_kernel_nofault(&fg_hi, (char *)pdata + 0x6fc, 4);
-			pr_warn("yucca_fast_charge: fg_full pair not found lo=%d hi=%d\n",
-				fg_lo, fg_hi);
-			atomic_set(&yucca_fc_fg_full_mv, fg_hi);
+			pr_warn("yucca_fast_charge: fg_full candidates=%d, not writing
+", hits);
+			atomic_set(&yucca_fc_fg_full_mv, -hits);
 		}
 	}
 
@@ -3374,8 +3382,8 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
 	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
 			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
-	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 1000));
-	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 1000));
+	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 800));
+	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 800));
 	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
@@ -3445,8 +3453,9 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	}
 
 	/* Live config update ("cfg mode=... hard_limit=... siop_lock=...") when already active. */
-	if (trimmed_len >= 4 && memcmp(ctx->kbuf, "cfg", 3) == 0 &&
-	    yucca_is_ascii_space(ctx->kbuf[3])) {
+	if ((trimmed_len >= 4 && memcmp(ctx->kbuf, "cfg", 3) == 0 &&
+	     yucca_is_ascii_space(ctx->kbuf[3])) ||
+	    (atomic_read(&yucca_fc_enabled) && strchr(ctx->kbuf, "="))) {
 		if (!atomic_read(&yucca_fc_enabled)) {
 			ret = -EACCES;
 			goto out;
@@ -3460,8 +3469,10 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
-	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
-		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
+		if (memcmp(ctx->kbuf, "cfg", 3) == 0 && yucca_is_ascii_space(ctx->kbuf[3]))
+			yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
+		else
+			yucca_fc_parse_cfg_tokens(ctx->kbuf, trimmed_len, &cfg);
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
 		yucca_fc_qi2_mpp_set(cfg.wpc_step != 0);
@@ -3506,7 +3517,6 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
-	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
