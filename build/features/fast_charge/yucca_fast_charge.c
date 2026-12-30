@@ -1714,6 +1714,12 @@ static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
 static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
+static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
+static void *yucca_fc_fv_vote_ptr;
+static int yucca_fc_fv_vote_event = -1;
+static void yucca_fc_fv_sync_work_fn(struct work_struct *work);
+static DECLARE_WORK(yucca_fc_fv_sync_work, yucca_fc_fv_sync_work_fn);
 static int yucca_fc_dc_ram_applied_fv;
 static atomic_t yucca_fc_siop_lock = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_step = ATOMIC_INIT(1);
@@ -2819,6 +2825,8 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 	/* 2b) FV aging-step float voltage lift to cfg dc_fv (non-DC paths) */
 	if (strcmp(vname, "FV") == 0 && strcmp(ename, "VOTER_AGING_STEP") == 0) {
+		yucca_fc_fv_vote_ptr = (void *)vote_ptr;
+		yucca_fc_fv_vote_event = event;
 		if (en && !tripped && val >= 4000 && val <= YUCCA_FC_DC_FV_MAX_MV &&
 		    val < atomic_read(&yucca_fc_dc_fv_cfg_mv)) {
 			regs->regs[3] = (u64)(s64)atomic_read(&yucca_fc_dc_fv_cfg_mv);
@@ -2875,6 +2883,103 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 static struct kretprobe yucca_fc_krp;
 static struct kprobe yucca_fc_lrp_kp;
 static struct kprobe yucca_fc_vote_kp;
+
+/*
+ * Sync cfg dc_fv to the two places the vote handler cannot reach on its own:
+ *  - pdata fg_full_voltage[0] (sec_battery.ko show reads pdata+0x6fc,
+ *    second value pdata+0x6f8=4350; the sysfs store has no case for this
+ *    attr and always returns -EINVAL, so filp_open/kernel_write never worked)
+ *  - FV VOTER_AGING_STEP, which sec_bat_aging_check votes only once per
+ *    aging-step change (before App writes cfg), so re-vote it ourselves.
+ * Offsets verified against vendor sec-battery.ko disassembly; both are
+ * value/name validated at runtime before use.
+ */
+static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
+{
+	struct power_supply *psy;
+	void *battery = NULL, *pdata = NULL, *fv_ptr = NULL;
+	int cfg_mv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
+	int fg_lo = 0, fg_hi = 0, ret = -ENODEV;
+	char vname[16], ename[32];
+
+	psy = power_supply_get_by_name("battery");
+	if (!psy)
+		goto out;
+	battery = power_supply_get_drvdata(psy);
+	if (!battery || IS_ERR(battery))
+		goto out_put;
+	if (copy_from_kernel_nofault(&pdata, (char *)battery + 8,
+				     sizeof(pdata)) != 0 ||
+	    !pdata || IS_ERR(pdata))
+		goto out_put;
+
+	/* fg_full_voltage: pdata+0x6f8=4350 (vf), pdata+0x6fc=full voltage */
+	if (copy_from_kernel_nofault(&fg_lo, (char *)pdata + 0x6f8,
+				     sizeof(fg_lo)) == 0 &&
+	    copy_from_kernel_nofault(&fg_hi, (char *)pdata + 0x6fc,
+				     sizeof(fg_hi)) == 0 &&
+	    fg_lo == 4350 && fg_hi >= 4420 && fg_hi <= YUCCA_FC_DC_FV_MAX_MV) {
+		*(int *)((char *)pdata + 0x6fc) = cfg_mv;
+		atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
+	} else {
+		pr_warn("yucca_fast_charge: fg_full_voltage validate fail lo=%d hi=%d\n",
+			fg_lo, fg_hi);
+		atomic_set(&yucca_fc_fg_full_mv, fg_hi);
+	}
+
+	/* FV voter ptr: battery+0x1758 (sec_bat_aging_check), else captured */
+	if (copy_from_kernel_nofault(&fv_ptr, (char *)battery + 0x1758,
+				     sizeof(fv_ptr)) != 0 ||
+	    !fv_ptr || IS_ERR(fv_ptr) ||
+	    !yucca_fc_read_vote_names(fv_ptr, 17, vname, sizeof(vname),
+				      ename, sizeof(ename)) ||
+	    strcmp(vname, "FV") != 0 || strcmp(ename, "VOTER_AGING_STEP") != 0) {
+		fv_ptr = yucca_fc_fv_vote_ptr;
+		if (!fv_ptr ||
+		    !yucca_fc_read_vote_names(fv_ptr, yucca_fc_fv_vote_event,
+					      vname, sizeof(vname),
+					      ename, sizeof(ename)) ||
+		    strcmp(vname, "FV") != 0 ||
+		    strcmp(ename, "VOTER_AGING_STEP") != 0) {
+			pr_warn("yucca_fast_charge: FV voter not found vname=%s ename=%s\n",
+				vname, ename);
+			goto out_put;
+		}
+		ret = -EAGAIN;
+	} else {
+		yucca_fc_fv_vote_ptr = fv_ptr;
+		yucca_fc_fv_vote_event = 17;
+	}
+
+	if (yucca_fc_vote_kp.addr) {
+		register void *x0 asm("x0") = fv_ptr;
+		register long x1 asm("x1") = yucca_fc_fv_vote_event;
+		register long x2 asm("x2") = 1;
+		register long x3 asm("x3") = cfg_mv;
+		register const char *x4 asm("x4") = "yucca_fast_charge";
+		register long x5 asm("x5") = 0;
+		register long x16 asm("x16") = (long)yucca_fc_vote_kp.addr;
+
+		asm volatile("blr %6"
+			     : "+r"(x0)
+			     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5),
+			       "r"(x16)
+			     : "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+			       "x13", "x14", "x15", "x17", "x18", "x30",
+			       "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+			       "v16", "v17", "v18", "v19", "v20", "v21",
+			       "v22", "v23", "v24", "v25", "v26", "v27",
+			       "v28", "v29", "v30", "v31", "memory", "cc");
+		ret = (int)(long)x0;
+	}
+	power_supply_changed(psy);
+out_put:
+	power_supply_put(psy);
+out:
+	atomic_set(&yucca_fc_fv_sync_ret, ret);
+	pr_info("yucca_fast_charge: dc_fv sync cfg=%d fg=%d fv_vote_ret=%d\n",
+		cfg_mv, atomic_read(&yucca_fc_fg_full_mv), ret);
+}
 
 /* Must be called with yucca_fc_lock held. */
 static int yucca_fc_attach_locked(void)
@@ -3050,7 +3155,9 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "ic_gov_cap_ma=%d\n"
 		   "ic_gov_rel_blocked=%d\n"
 		   "ibat_ma=%d\n"
-		   "vbat_mv=%d\n",
+		   "vbat_mv=%d\n"
+		   "fg_full_mv=%d\n"
+		   "fv_sync_ret=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -3082,7 +3189,9 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_ic_gov_cap_ma),
 		   atomic_read(&yucca_fc_ic_gov_rel_blocked),
 		   atomic_read(&yucca_fc_ibat_ma),
-		   atomic_read(&yucca_fc_vbat_mv));
+		   atomic_read(&yucca_fc_vbat_mv),
+		   atomic_read(&yucca_fc_fg_full_mv),
+		   atomic_read(&yucca_fc_fv_sync_ret));
 	return 0;
 }
 
@@ -3101,17 +3210,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
 	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
 			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
-	{
-		struct file *f = filp_open("/sys/class/power_supply/battery/fg_full_voltage",
-					   O_WRONLY, 0);
-		if (!IS_ERR(f)) {
-			char buf[16];
-			int n = scnprintf(buf, sizeof(buf), "%d 4350\n",
-					  atomic_read(&yucca_fc_dc_fv_cfg_mv));
-			kernel_write(f, buf, n, &f->f_pos);
-			filp_close(f, NULL);
-		}
-	}
+	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
 		int bat = atomic_read(&yucca_fc_last_real_temp);
