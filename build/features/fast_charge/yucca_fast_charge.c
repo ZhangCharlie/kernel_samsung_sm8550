@@ -68,6 +68,7 @@
 #define YUCCA_FC_TARGET_SYM      "sec_bat_get_temperature"
 #define YUCCA_FC_LRP_SYM         "sec_bat_store_attrs"
 #define YUCCA_FC_VOTE_SYM        "_sec_vote"
+#define YUCCA_FC_PPS_SYM         "sec_pd_select_pps"
 
 /* Samsung enum sec_battery_adc_channel (identical at sec_bat_thm_info+40 on S23/S24/S25). */
 #define YUCCA_FC_CH_DCHG         0
@@ -1084,6 +1085,7 @@ struct yucca_fc_cfg {
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
+	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 800 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1168,6 +1170,8 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 		} else if (eq - start == 5 && memcmp(str + start, "dc_fv", 5) == 0) {
 			cfg->dc_fv = yucca_fc_clamp_int(val, YUCCA_FC_DC_FV_CFG_MIN_MV,
 							YUCCA_FC_DC_FV_MAX_MV);
+		} else if (eq - start == 10 && memcmp(str + start, "pps_offset", 10) == 0) {
+			cfg->pps_offset = yucca_fc_clamp_int(val, 0, 1000);
 		}
 	}
 }
@@ -1716,6 +1720,11 @@ static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
 static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
+static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(800);
+static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
+static atomic_t yucca_fc_pps_offset_cnt = ATOMIC_INIT(0);
 static void *yucca_fc_fv_vote_ptr;
 static int yucca_fc_fv_vote_event = -1;
 static void yucca_fc_fv_sync_work_fn(struct work_struct *work);
@@ -2880,9 +2889,43 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	return 0;
 }
 
+/*
+ * PPS request voltage offset: sec_pd_select_pps(pdo_idx, mv, ma) forwards
+ * to max77705_select_pps which clamps mv to the APDO range and builds the
+ * RDO (mv/20). Adding offset here compensates cable drop (req 10200,
+ * vin ~9260). Closed-loop caveat: if sec-direct-charger recomputes the
+ * request from vin feedback it may lower the next request and cancel the
+ * offset; pps_req_orig_mv vs pps_req_mv in stat shows whether that happens.
+ */
+static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+#ifdef CONFIG_ARM64
+	int mv = (int)regs->regs[1];
+	int ma = (int)regs->regs[2];
+	int off = atomic_read(&yucca_fc_pps_offset_mv);
+	int applied;
+
+	if (!atomic_read(&yucca_fc_enabled) || off <= 0)
+		return 0;
+	if (mv < 3000 || mv > 11000 || ma <= 0 || ma > 6000)
+		return 0;
+	applied = mv + off;
+	if (applied > 11000)
+		applied = 11000;
+	regs->regs[1] = (u64)(s64)applied;
+	atomic_set(&yucca_fc_pps_req_orig_mv, mv);
+	atomic_set(&yucca_fc_pps_req_mv, applied);
+	atomic_set(&yucca_fc_pps_req_ma, ma);
+	atomic_inc(&yucca_fc_pps_offset_cnt);
+#endif
+	return 0;
+}
+
 static struct kretprobe yucca_fc_krp;
 static struct kprobe yucca_fc_lrp_kp;
 static struct kprobe yucca_fc_vote_kp;
+static struct kprobe yucca_fc_pps_kp;
+static bool yucca_fc_pps_probed;
 
 /*
  * Sync cfg dc_fv to the two places the vote handler cannot reach on its own:
@@ -2965,7 +3008,7 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 			     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5),
 			       "r"(x16)
 			     : "x6", "x7", "x8", "x9", "x10", "x11", "x12",
-			       "x13", "x14", "x15", "x17", "x18", "x30",
+			       "x13", "x14", "x15", "x17", "x30",
 			       "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
 			       "v16", "v17", "v18", "v19", "v20", "v21",
 			       "v22", "v23", "v24", "v25", "v26", "v27",
@@ -3041,12 +3084,33 @@ static int yucca_fc_attach_locked(void)
 				YUCCA_FC_VOTE_SYM, vote_ret);
 		}
 	}
+	if (!yucca_fc_pps_probed) {
+		int pps_ret;
+
+		memset(&yucca_fc_pps_kp, 0, sizeof(yucca_fc_pps_kp));
+		yucca_fc_pps_kp.symbol_name = YUCCA_FC_PPS_SYM;
+		yucca_fc_pps_kp.pre_handler = yucca_fc_pps_pre_handler;
+
+		pps_ret = register_kprobe(&yucca_fc_pps_kp);
+		if (pps_ret == 0) {
+			yucca_fc_pps_probed = true;
+			pr_info("yucca_fast_charge: attached PPS kprobe to %s\n",
+				YUCCA_FC_PPS_SYM);
+		} else if (pps_ret != -ENOENT) {
+			pr_warn("yucca_fast_charge: PPS kprobe %s failed (%d)\n",
+				YUCCA_FC_PPS_SYM, pps_ret);
+		}
+	}
 	return ret;
 }
 
 /* Must be called with yucca_fc_lock held. */
 static void yucca_fc_detach_locked(void)
 {
+	if (yucca_fc_pps_probed) {
+		unregister_kprobe(&yucca_fc_pps_kp);
+		yucca_fc_pps_probed = false;
+	}
 	if (yucca_fc_vote_probed) {
 		unregister_kprobe(&yucca_fc_vote_kp);
 		yucca_fc_vote_probed = false;
@@ -3157,7 +3221,12 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "ibat_ma=%d\n"
 		   "vbat_mv=%d\n"
 		   "fg_full_mv=%d\n"
-		   "fv_sync_ret=%d\n",
+		   "fv_sync_ret=%d\n"
+		   "pps_offset=%d\n"
+		   "pps_req_orig_mv=%d\n"
+		   "pps_req_mv=%d\n"
+		   "pps_req_ma=%d\n"
+		   "pps_offset_cnt=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -3191,7 +3260,12 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_ibat_ma),
 		   atomic_read(&yucca_fc_vbat_mv),
 		   atomic_read(&yucca_fc_fg_full_mv),
-		   atomic_read(&yucca_fc_fv_sync_ret));
+		   atomic_read(&yucca_fc_fv_sync_ret),
+		   atomic_read(&yucca_fc_pps_offset_mv),
+		   atomic_read(&yucca_fc_pps_req_orig_mv),
+		   atomic_read(&yucca_fc_pps_req_mv),
+		   atomic_read(&yucca_fc_pps_req_ma),
+		   atomic_read(&yucca_fc_pps_offset_cnt));
 	return 0;
 }
 
@@ -3210,6 +3284,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
 	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
 			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
+	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 1000));
 	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
@@ -3292,6 +3367,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
 	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
+	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
@@ -3336,6 +3412,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
 	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
+	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
