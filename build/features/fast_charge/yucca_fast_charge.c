@@ -3036,12 +3036,10 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 		if (hits == 1) {
 			*(int *)((char *)hit_base + hit_full_off) = cfg_mv;
 			atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
-			pr_info("yucca_fast_charge: fg_full pair base=%d off=0x%x
-",
+			pr_info("yucca_fast_charge: fg_full pair base=%d off=0x%x\n",
 				hit_base == battery ? 0 : 1, hit_off);
 		} else {
-			pr_warn("yucca_fast_charge: fg_full candidates=%d, not writing
-", hits);
+			pr_warn("yucca_fast_charge: fg_full candidates=%d, not writing\n", hits);
 			atomic_set(&yucca_fc_fg_full_mv, -hits);
 		}
 	}
