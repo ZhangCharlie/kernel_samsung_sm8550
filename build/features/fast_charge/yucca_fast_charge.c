@@ -2996,7 +2996,7 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 	struct power_supply *psy;
 	void *battery = NULL, *pdata = NULL, *fv_ptr = NULL;
 	int cfg_mv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
-	int fg_lo = 0, fg_hi = 0, ret = -ENODEV;
+	int ret = -ENODEV;
 	char vname[16], ename[32];
 
 	psy = power_supply_get_by_name("battery");
@@ -3453,7 +3453,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	/* Live config update ("cfg mode=... hard_limit=... siop_lock=...") when already active. */
 	if ((trimmed_len >= 4 && memcmp(ctx->kbuf, "cfg", 3) == 0 &&
 	     yucca_is_ascii_space(ctx->kbuf[3])) ||
-	    (atomic_read(&yucca_fc_enabled) && strchr(ctx->kbuf, "="))) {
+	    (atomic_read(&yucca_fc_enabled) && strchr(ctx->kbuf, '='))) {
 		if (!atomic_read(&yucca_fc_enabled)) {
 			ret = -EACCES;
 			goto out;
