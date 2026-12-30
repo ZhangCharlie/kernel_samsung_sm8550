@@ -2906,34 +2906,43 @@ static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
 #ifdef CONFIG_ARM64
 	int mv = (int)regs->regs[1];
 	int ma = (int)regs->regs[2];
-	int off = atomic_read(&yucca_fc_pps_offset_mv);
-	int applied;
+	int budget = atomic_read(&yucca_fc_pps_offset_mv);
+	int spoof = atomic_read(&yucca_fc_vin_spoof_mv);
+	int off, applied;
+	static int last_applied;
 
-	if (!atomic_read(&yucca_fc_enabled) || off <= 0)
+	/* Total budget: pps_offset is the total request increase.
+	 * vin_spoof already raises the loop request by ~spoof, so the
+	 * direct PPS offset only tops up the remainder. Both at 800
+	 * used to stack to ~1500 (orig 8320 -> req 9820, power fell
+	 * to ~10W). pps_offset=0 turns both mechanisms off. */
+	if (spoof > budget)
+		spoof = budget;
+	off = budget - spoof;
+	if (!atomic_read(&yucca_fc_enabled) || budget <= 0 ||
+	    mv < 8000 || mv > 11000 || ma < 3000 || ma > 6000) {
+		last_applied = 0;
+		atomic_set(&yucca_fc_pps_req_orig_mv, mv);
+		atomic_set(&yucca_fc_pps_req_mv, mv);
+		atomic_set(&yucca_fc_pps_req_ma, ma);
 		return 0;
-	if (mv < 8000 || mv > 11000 || ma < 3000 || ma > 6000)
-		return 0;
+	}
 	applied = mv + off;
 	if (applied > 11000)
 		applied = 11000;
-	/* Slew-limit applied voltage: closed loop hunts when offset steps
-	 * instantly (+800 made orig swing 8.4-9.7V, ibat dropped negative).
-	 * Move at most 40mV per request toward target. */
-	{
-		static int last_applied;
-		if (last_applied > 0) {
-			if (applied > last_applied + 40)
-				applied = last_applied + 40;
-			else if (applied < last_applied - 40)
-				applied = last_applied - 40;
-		}
-		last_applied = applied;
-	}
+	/* Slew-limit upward only: closed loop hunts when offset steps
+	 * instantly. Downward (offset reduced/off, loop lowering orig)
+	 * applies immediately so turning offset off recovers at once
+	 * instead of leaving the request stuck high. */
+	if (last_applied > 0 && applied > last_applied + 40)
+		applied = last_applied + 40;
+	last_applied = applied;
 	regs->regs[1] = (u64)(s64)applied;
 	atomic_set(&yucca_fc_pps_req_orig_mv, mv);
 	atomic_set(&yucca_fc_pps_req_mv, applied);
 	atomic_set(&yucca_fc_pps_req_ma, ma);
-	atomic_inc(&yucca_fc_pps_offset_cnt);
+	if (off > 0)
+		atomic_inc(&yucca_fc_pps_offset_cnt);
 #endif
 	return 0;
 }
@@ -2964,7 +2973,10 @@ static int yucca_fc_adc_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 #ifdef CONFIG_ARM64
 	struct yucca_fc_adc_ctx *ctx = (struct yucca_fc_adc_ctx *)ri->data;
 	int spoof = atomic_read(&yucca_fc_vin_spoof_mv);
+	int budget = atomic_read(&yucca_fc_pps_offset_mv);
 	long vin_uv = (long)regs->regs[0];
+	if (spoof > budget)
+		spoof = budget;
 	if (ctx->channel == 7 && spoof > 0 &&
 	    atomic_read(&yucca_fc_enabled) && atomic_read(&yucca_fc_charging) &&
 	    vin_uv >= 8000000 && vin_uv <= 11500000) {
@@ -3010,37 +3022,53 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 	    !pdata || IS_ERR(pdata))
 		goto out_put;
 
-	/* fg_full_voltage: sysfs prints "<full> 4350"; the pair lives in
-	 * battery/pdata but exact offset unverified (0x6f8/0x6fc was CISD
-	 * stats, runtime hi=60). Scan both structs for adjacent
-	 * (4420..4500,4350) or (4350,4420..4500); write only if the
-	 * candidate is unique, else report -count in fg_full_mv. */
+	/* fg_full_voltage show (sec_bat_show_attrs case 89, disasm):
+	 * prints "%d %d" = charger psy CONSTANT_CHARGE_VOLTAGE (prop
+	 * 31, via pdata+0x708 charger_name = sec-direct-charger)
+	 * and a pdata field selected by battery+0x114c flags
+	 * (0x6e4 / 0x280 / 0x288 / 0x284, the 4350 second value).
+	 * There is no adjacent (4420,4350) pair to scan for -- that
+	 * is why candidates=0. The FV voter alone does not push the
+	 * value to the charger, so set prop 31 on the charger psy
+	 * (same path as sec-battery set_float_voltage) and read it
+	 * back into fg_full_mv. */
 	{
-		void *bases[2] = { battery, pdata };
-		int limits[2] = { 0x2000, 0x1000 };
-		void *hit_base = NULL;
-		int hit_off = -1, hit_full_off = -1, hits = 0, bi, o;
-		for (bi = 0; bi < 2; bi++) {
-			for (o = 0; o <= limits[bi]; o += 4) {
-				int a = 0, b = 0;
-				if (copy_from_kernel_nofault(&a, (char *)bases[bi] + o, 4) ||
-				    copy_from_kernel_nofault(&b, (char *)bases[bi] + o + 4, 4))
-					continue;
-				if (a >= 4420 && a <= YUCCA_FC_DC_FV_MAX_MV && b == 4350) {
-					hits++; hit_base = bases[bi]; hit_off = o; hit_full_off = o;
-				} else if (a == 4350 && b >= 4420 && b <= YUCCA_FC_DC_FV_MAX_MV) {
-					hits++; hit_base = bases[bi]; hit_off = o; hit_full_off = o + 4;
-				}
-			}
-		}
-		if (hits == 1) {
-			*(int *)((char *)hit_base + hit_full_off) = cfg_mv;
-			atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
-			pr_info("yucca_fast_charge: fg_full pair base=%d off=0x%x\n",
-				hit_base == battery ? 0 : 1, hit_off);
+		const char *chg_name = NULL;
+		struct power_supply *chg_psy;
+		union power_supply_propval val;
+		int flags = 0, second = 0, second_off, r;
+
+		copy_from_kernel_nofault(&flags, (char *)battery + 0x114c, 4);
+		if (!(flags & 0xb8))
+			second_off = 0x6e4;
+		else if (flags & 0x20)
+			second_off = 0x280;
+		else if (flags & 0x10)
+			second_off = 0x288;
+		else
+			second_off = 0x284;
+		copy_from_kernel_nofault(&second, (char *)pdata + second_off, 4);
+		copy_from_kernel_nofault(&chg_name, (char *)pdata + 0x708,
+					 sizeof(chg_name));
+		chg_psy = chg_name ? power_supply_get_by_name(chg_name) : NULL;
+		if (!chg_psy) {
+			pr_warn("yucca_fast_charge: fg charger psy %s not found\n",
+				chg_name ? chg_name : "(null)");
+			atomic_set(&yucca_fc_fg_full_mv, -ENODEV);
 		} else {
-			pr_warn("yucca_fast_charge: fg_full candidates=%d, not writing\n", hits);
-			atomic_set(&yucca_fc_fg_full_mv, -hits);
+			val.intval = cfg_mv;
+			r = power_supply_set_property(chg_psy,
+				POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val);
+			val.intval = 0;
+			if (!r)
+				r = power_supply_get_property(chg_psy,
+					POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+					&val);
+			atomic_set(&yucca_fc_fg_full_mv, r ? r : val.intval);
+			pr_info("yucca_fast_charge: fg_full set %s prop31=%d ret=%d readback=%d second=pdata+0x%x:%d flags=0x%x\n",
+				chg_name, cfg_mv, r, val.intval,
+				second_off, second, flags);
+			power_supply_put(chg_psy);
 		}
 	}
 
