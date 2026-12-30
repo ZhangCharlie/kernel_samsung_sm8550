@@ -102,6 +102,8 @@
 #define YUCCA_FC_DC_FV_MIN_MV    4350
 #define YUCCA_FC_DC_FV_MAX_MV    4500
 #define YUCCA_FC_DC_FV_DEF_MV    4420  /* S23U/S24U/S25U stock chg_float_voltage */
+#define YUCCA_FC_DC_FV_CFG_DEF_MV 4420 /* stock default; App writes 4480 after confirm */
+#define YUCCA_FC_DC_FV_CFG_MIN_MV 4420
 #define YUCCA_FC_DC_FV_BAL_CAP_MV 4380
 
 /*
@@ -1081,6 +1083,7 @@ struct yucca_fc_cfg {
 	int dc_step;    /* 0 or 1: wired PPS DC step current unlock */
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
+	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1162,6 +1165,9 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->wpc_step = val ? 1 : 0;
 		} else if (eq - start == 10 && memcmp(str + start, "ic_cushion", 10) == 0) {
 			cfg->ic_cushion = yucca_fc_clamp_int(val, 500, 750);
+		} else if (eq - start == 5 && memcmp(str + start, "dc_fv", 5) == 0) {
+			cfg->dc_fv = yucca_fc_clamp_int(val, YUCCA_FC_DC_FV_CFG_MIN_MV,
+							YUCCA_FC_DC_FV_MAX_MV);
 		}
 	}
 }
@@ -1264,11 +1270,10 @@ static int yucca_fc_lift_dc_fv_mv_v3(int value_mv, int mode, bool tripped, int d
 
 	if (tripped || value_mv < 4000 || value_mv > YUCCA_FC_DC_FV_MAX_MV)
 		return value_mv;
-	cap_mv = yucca_fc_clamp_int(dt_fv_mv > 0 ? dt_fv_mv : YUCCA_FC_DC_FV_DEF_MV,
-				    YUCCA_FC_DC_FV_MIN_MV, YUCCA_FC_DC_FV_MAX_MV);
-	target_mv = (mode == YUCCA_FC_MODE_FULL)
-		? cap_mv
-		: ((cap_mv < YUCCA_FC_DC_FV_BAL_CAP_MV) ? cap_mv : YUCCA_FC_DC_FV_BAL_CAP_MV);
+	/* dt_fv_mv now carries the explicit cfg dc_fv target (default 4420). */
+	cap_mv = yucca_fc_clamp_int(dt_fv_mv > 0 ? dt_fv_mv : YUCCA_FC_DC_FV_CFG_DEF_MV,
+				    YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV);
+	target_mv = cap_mv;
 	return (value_mv < target_mv) ? target_mv : value_mv;
 }
 
@@ -1708,6 +1713,8 @@ static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
 static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
 static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
+static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
+static int yucca_fc_dc_ram_applied_fv;
 static atomic_t yucca_fc_siop_lock = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_step = ATOMIC_INIT(1);
 static atomic_t yucca_fc_wpc_step = ATOMIC_INIT(1);
@@ -1775,7 +1782,7 @@ static void yucca_fc_ic_gov_reset(void)
 static bool yucca_fc_ic_gov_release_ok(void)
 {
 	int cap = atomic_read(&yucca_fc_ic_gov_cap_ma);
-	int fv = atomic_read(&yucca_fc_dt_dc_fv_mv);
+	int fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	bool valid = atomic_read(&yucca_fc_ibat_valid) != 0;
 	unsigned long ts = (unsigned long)atomic_long_read(&yucca_fc_ibat_jiffies);
 	bool fresh = valid && !time_after(jiffies, ts + msecs_to_jiffies(YUCCA_FC_IBAT_FRESH_MS));
@@ -2098,7 +2105,8 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 	       !atomic_read(&yucca_fc_tripped);
 
 	mutex_lock(&yucca_fc_dc_ram_lock);
-	if (want == yucca_fc_dc_ram_applied) {
+	if (want == yucca_fc_dc_ram_applied &&
+	    (!want || yucca_fc_dc_ram_applied_fv == atomic_read(&yucca_fc_dc_fv_cfg_mv))) {
 		mutex_unlock(&yucca_fc_dc_ram_lock);
 		if (force_psy_wake) {
 			psy = power_supply_get_by_name("battery");
@@ -2166,10 +2174,12 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 		}
 
 		for (r = 0; r < age_len; r++) {
-			u32 peak = tbl_iout[r][0];
+			u32 peak = yucca_fc_dc_ram_applied ? yucca_fc_orig_dc_iout[r][0]
+							   : tbl_iout[r][0];
 
 			for (c = 0; c < dc_step; c++) {
-				yucca_fc_orig_dc_iout[r][c] = tbl_iout[r][c];
+				if (!yucca_fc_dc_ram_applied)
+					yucca_fc_orig_dc_iout[r][c] = tbl_iout[r][c];
 				tbl_iout[r][c] = peak;
 			}
 		}
@@ -2182,10 +2192,11 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 						     sizeof(vf_last)) == 0 &&
 			    vf_last >= 4100 && vf_last <= 4600) {
 				for (r = 0; r < age_len; r++) {
-					u32 target = tbl_vf[r][dc_step - 1];
+					u32 target = (u32)atomic_read(&yucca_fc_dc_fv_cfg_mv);
 
 					for (c = 0; c < dc_step; c++) {
-						yucca_fc_orig_dc_vf[r][c] = tbl_vf[r][c];
+						if (!yucca_fc_dc_ram_applied)
+							yucca_fc_orig_dc_vf[r][c] = tbl_vf[r][c];
 						tbl_vf[r][c] = target;
 					}
 				}
@@ -2201,10 +2212,11 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 						     sizeof(cv_last)) == 0 &&
 			    cv_last >= 4000 && cv_last <= 4600) {
 				for (r = 0; r < age_len; r++) {
-					u32 target = tbl_cvol[r][dc_step - 1];
+					u32 target = (u32)atomic_read(&yucca_fc_dc_fv_cfg_mv);
 
 					for (c = 0; c < dc_step; c++) {
-						yucca_fc_orig_dc_cvol[r][c] = tbl_cvol[r][c];
+						if (!yucca_fc_dc_ram_applied)
+							yucca_fc_orig_dc_cvol[r][c] = tbl_cvol[r][c];
 						tbl_cvol[r][c] = target;
 					}
 				}
@@ -2225,7 +2237,8 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 							? 90U
 							: min(80U + c * 2U, 88U);
 
-						yucca_fc_orig_dc_csoc[r][c] = tbl_csoc[r][c];
+						if (!yucca_fc_dc_ram_applied)
+							yucca_fc_orig_dc_csoc[r][c] = tbl_csoc[r][c];
 						tbl_csoc[r][c] = soc;
 					}
 				}
@@ -2237,6 +2250,7 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 		yucca_fc_dc_saved_steps = dc_step;
 		yucca_fc_dc_saved_mask = mask;
 		yucca_fc_dc_ram_applied = true;
+		yucca_fc_dc_ram_applied_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 		atomic_set(&yucca_fc_dc_ram_patched, 1);
 		yucca_fc_trigger_wired_reeval(battery, &yucca_fc_dc_off);
 		did_change = true;
@@ -2284,6 +2298,7 @@ static void yucca_fc_dc_ram_sync(bool force_psy_wake)
 		}
 
 		yucca_fc_dc_ram_applied = false;
+		yucca_fc_dc_ram_applied_fv = 0;
 		atomic_set(&yucca_fc_dc_ram_patched, 0);
 		yucca_fc_trigger_wired_reeval(battery, &yucca_fc_dc_off);
 		did_change = true;
@@ -2744,7 +2759,7 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 		atomic_set(&yucca_fc_dc_active, 1);
 		if (atomic_read(&yucca_fc_dc_step) && !tripped) {
 			int lifted_fv = yucca_fc_lift_dc_fv_mv_v3(
-				val, mode, tripped, atomic_read(&yucca_fc_dt_dc_fv_mv));
+				val, mode, tripped, atomic_read(&yucca_fc_dc_fv_cfg_mv));
 			if (lifted_fv > val) {
 				regs->regs[3] = (u64)(s64)lifted_fv;
 				atomic_inc(&yucca_fc_dc_fv_lifted);
@@ -2798,6 +2813,16 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 				if (lifted > val)
 					atomic_inc(&yucca_fc_dc_lifted);
 			}
+		}
+		return 0;
+	}
+
+	/* 2b) FV aging-step float voltage lift to cfg dc_fv (non-DC paths) */
+	if (strcmp(vname, "FV") == 0 && strcmp(ename, "VOTER_AGING_STEP") == 0) {
+		if (en && !tripped && val >= 4000 && val <= YUCCA_FC_DC_FV_MAX_MV &&
+		    val < atomic_read(&yucca_fc_dc_fv_cfg_mv)) {
+			regs->regs[3] = (u64)(s64)atomic_read(&yucca_fc_dc_fv_cfg_mv);
+			atomic_inc(&yucca_fc_dc_fv_lifted);
 		}
 		return 0;
 	}
@@ -3048,7 +3073,7 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_last_real_usb),
 		   atomic_read(&yucca_fc_last_real_wpc),
 		   atomic_read(&yucca_fc_dc_active),
-		   atomic_read(&yucca_fc_dt_dc_fv_mv),
+		   atomic_read(&yucca_fc_dc_fv_cfg_mv),
 		   atomic_read(&yucca_fc_dc_fv_lifted),
 		   atomic_read(&yucca_fc_charging),
 		   atomic_read(&yucca_fc_dc_ram_patched),
@@ -3074,6 +3099,19 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_dc_step, cfg->dc_step);
 	atomic_set(&yucca_fc_wpc_step, cfg->wpc_step);
 	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
+	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
+			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
+	{
+		struct file *f = filp_open("/sys/class/power_supply/battery/fg_full_voltage",
+					   O_WRONLY, 0);
+		if (!IS_ERR(f)) {
+			char buf[16];
+			int n = scnprintf(buf, sizeof(buf), "%d 4350\n",
+					  atomic_read(&yucca_fc_dc_fv_cfg_mv));
+			kernel_write(f, buf, n, &f->f_pos);
+			filp_close(f, NULL);
+		}
+	}
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
 		int bat = atomic_read(&yucca_fc_last_real_temp);
@@ -3153,7 +3191,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 		cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 		cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
-		cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
+	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
+	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
@@ -3196,7 +3235,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 	cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 	cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
-		cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
+	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
+	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
