@@ -114,7 +114,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, with 56.0 C 82% cushion.
+ *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, no cushion; hard limit only.
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -132,7 +132,7 @@
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
 #define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief below 57.5 C */
-#define YUCCA_FC_IC_GOV_DOWN_C   560   /* 56.0 C: smooth cushion from 56.0 C, 6.0 C below hard limit (Full & Balanced) */
+#define YUCCA_FC_IC_GOV_DOWN_C   10000 /* disabled: no IC cushion, only 62.0 C hard limit (sentinel above any real temp) */
 #define YUCCA_FC_IC_GOV_UP_C     500   /* 50.0 C: 6.0 C hysteresis recovery, avoid re-engage loop */
 #define YUCCA_FC_IC_GOV_EMERG_C  580   /* 58.0 C: bypass dwell hold for emergency step-down */
 #define YUCCA_FC_IC_GOV_CAP_PCT  82    /* 82% current (~33% less I^2R IC heat) */
