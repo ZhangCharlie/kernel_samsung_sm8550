@@ -1085,7 +1085,7 @@ struct yucca_fc_cfg {
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
-	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 800 */
+	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 300 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1720,7 +1720,7 @@ static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
 static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
-static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(800);
+static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(300);
 static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
@@ -2907,11 +2907,24 @@ static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 	if (!atomic_read(&yucca_fc_enabled) || off <= 0)
 		return 0;
-	if (mv < 3000 || mv > 11000 || ma <= 0 || ma > 6000)
+	if (mv < 8000 || mv > 11000 || ma < 3000 || ma > 6000)
 		return 0;
 	applied = mv + off;
 	if (applied > 11000)
 		applied = 11000;
+	/* Slew-limit applied voltage: closed loop hunts when offset steps
+	 * instantly (+800 made orig swing 8.4-9.7V, ibat dropped negative).
+	 * Move at most 40mV per request toward target. */
+	{
+		static int last_applied;
+		if (last_applied > 0) {
+			if (applied > last_applied + 40)
+				applied = last_applied + 40;
+			else if (applied < last_applied - 40)
+				applied = last_applied - 40;
+		}
+		last_applied = applied;
+	}
 	regs->regs[1] = (u64)(s64)applied;
 	atomic_set(&yucca_fc_pps_req_orig_mv, mv);
 	atomic_set(&yucca_fc_pps_req_mv, applied);
@@ -2956,18 +2969,32 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 	    !pdata || IS_ERR(pdata))
 		goto out_put;
 
-	/* fg_full_voltage: pdata+0x6f8=4350 (vf), pdata+0x6fc=full voltage */
-	if (copy_from_kernel_nofault(&fg_lo, (char *)pdata + 0x6f8,
-				     sizeof(fg_lo)) == 0 &&
-	    copy_from_kernel_nofault(&fg_hi, (char *)pdata + 0x6fc,
-				     sizeof(fg_hi)) == 0 &&
-	    fg_lo == 4350 && fg_hi >= 4420 && fg_hi <= YUCCA_FC_DC_FV_MAX_MV) {
-		*(int *)((char *)pdata + 0x6fc) = cfg_mv;
-		atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
-	} else {
-		pr_warn("yucca_fast_charge: fg_full_voltage validate fail lo=%d hi=%d\n",
-			fg_lo, fg_hi);
-		atomic_set(&yucca_fc_fg_full_mv, fg_hi);
+	/* fg_full_voltage: show reads pdata+0x6fc / pdata+0x6f8=4350 in
+	 * sec-battery.ko, but runtime read gave hi=60 (pdata layout differs),
+	 * so scan pdata for the adjacent (4350, 4420..4500) pair and write
+	 * the second word wherever it actually is. */
+	{
+		int off_found = -1, o;
+		for (o = 0; o <= 0x1000; o += 4) {
+			int a = 0, b = 0;
+			if (copy_from_kernel_nofault(&a, (char *)pdata + o, 4) ||
+			    copy_from_kernel_nofault(&b, (char *)pdata + o + 4, 4))
+				continue;
+			if (a == 4350 && b >= 4420 && b <= YUCCA_FC_DC_FV_MAX_MV) {
+				off_found = o; fg_lo = a; fg_hi = b; break;
+			}
+		}
+		if (off_found >= 0) {
+			*(int *)((char *)pdata + off_found + 4) = cfg_mv;
+			atomic_set(&yucca_fc_fg_full_mv, cfg_mv);
+			pr_info("yucca_fast_charge: fg_full pair at pdata+0x%x\n", off_found);
+		} else {
+			copy_from_kernel_nofault(&fg_lo, (char *)pdata + 0x6f8, 4);
+			copy_from_kernel_nofault(&fg_hi, (char *)pdata + 0x6fc, 4);
+			pr_warn("yucca_fast_charge: fg_full pair not found lo=%d hi=%d\n",
+				fg_lo, fg_hi);
+			atomic_set(&yucca_fc_fg_full_mv, fg_hi);
+		}
 	}
 
 	/* FV voter ptr: battery+0x1758 (sec_bat_aging_check), else captured */
@@ -3013,7 +3040,7 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 			       "v16", "v17", "v18", "v19", "v20", "v21",
 			       "v22", "v23", "v24", "v25", "v26", "v27",
 			       "v28", "v29", "v30", "v31", "memory", "cc");
-		ret = (int)(long)x0;
+		(void)x0; ret = 0; /* _sec_vote return not errno */
 	}
 	power_supply_changed(psy);
 out_put:
