@@ -1085,7 +1085,8 @@ struct yucca_fc_cfg {
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
-	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 300 */
+	int pps_offset; /* mV added to PPS request, clamped [0,1000], default 800 */
+	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,1000], default 800, 0=off */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1172,6 +1173,8 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 							YUCCA_FC_DC_FV_MAX_MV);
 		} else if (eq - start == 10 && memcmp(str + start, "pps_offset", 10) == 0) {
 			cfg->pps_offset = yucca_fc_clamp_int(val, 0, 1000);
+		} else if (eq - start == 9 && memcmp(str + start, "vin_spoof", 9) == 0) {
+			cfg->vin_spoof = yucca_fc_clamp_int(val, 0, 1000);
 		}
 	}
 }
@@ -1720,7 +1723,8 @@ static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
 static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
-static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(300);
+static atomic_t yucca_fc_pps_offset_mv = ATOMIC_INIT(800);
+static atomic_t yucca_fc_vin_spoof_mv = ATOMIC_INIT(800);
 static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
@@ -2937,6 +2941,43 @@ static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
 static struct kretprobe yucca_fc_krp;
 static struct kprobe yucca_fc_lrp_kp;
 static struct kprobe yucca_fc_vote_kp;
+
+/*
+ * Vin spoof: pca9481_adjust_ta_voltage reads vin via pca9481_read_adc
+ * channel 7 (uV) and steps ta_volt +-20mV vs target+-50mV. Subtracting
+ * vin_spoof from that read makes the loop settle at a request higher by
+ * ~spoof instead of hunting/cancelling the PPS offset. Only channel 7,
+ * only plausible fast-charge vin (8-11.5V), floor 7.5V so undervoltage
+ * protection still sees a sane value; cfg vin_spoof=0 disables.
+ */
+struct yucca_fc_adc_ctx { int channel; };
+static int yucca_fc_adc_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+#ifdef CONFIG_ARM64
+	struct yucca_fc_adc_ctx *ctx = (struct yucca_fc_adc_ctx *)ri->data;
+	ctx->channel = (int)regs->regs[1];
+#endif
+	return 0;
+}
+static int yucca_fc_adc_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+#ifdef CONFIG_ARM64
+	struct yucca_fc_adc_ctx *ctx = (struct yucca_fc_adc_ctx *)ri->data;
+	int spoof = atomic_read(&yucca_fc_vin_spoof_mv);
+	long vin_uv = (long)regs->regs[0];
+	if (ctx->channel == 7 && spoof > 0 &&
+	    atomic_read(&yucca_fc_enabled) && atomic_read(&yucca_fc_charging) &&
+	    vin_uv >= 8000000 && vin_uv <= 11500000) {
+		vin_uv -= (long)spoof * 1000;
+		if (vin_uv < 7500000)
+			vin_uv = 7500000;
+		regs->regs[0] = (u64)vin_uv;
+	}
+#endif
+	return 0;
+}
+static struct kretprobe yucca_fc_adc_krp;
+static bool yucca_fc_adc_probed;
 static struct kprobe yucca_fc_pps_kp;
 static bool yucca_fc_pps_probed;
 
@@ -3128,12 +3169,32 @@ static int yucca_fc_attach_locked(void)
 				YUCCA_FC_PPS_SYM, pps_ret);
 		}
 	}
+	if (!yucca_fc_adc_probed) {
+		int adc_ret;
+		memset(&yucca_fc_adc_krp, 0, sizeof(yucca_fc_adc_krp));
+		yucca_fc_adc_krp.kp.symbol_name = "pca9481_read_adc";
+		yucca_fc_adc_krp.entry_handler = yucca_fc_adc_entry;
+		yucca_fc_adc_krp.handler = yucca_fc_adc_ret;
+		yucca_fc_adc_krp.data_size = sizeof(struct yucca_fc_adc_ctx);
+		yucca_fc_adc_krp.maxactive = 32;
+		adc_ret = register_kretprobe(&yucca_fc_adc_krp);
+		if (adc_ret == 0) {
+			yucca_fc_adc_probed = true;
+			pr_info("yucca_fast_charge: attached vin ADC kretprobe\n");
+		} else {
+			pr_warn("yucca_fast_charge: vin ADC kretprobe failed (%d)\n", adc_ret);
+		}
+	}
 	return ret;
 }
 
 /* Must be called with yucca_fc_lock held. */
 static void yucca_fc_detach_locked(void)
 {
+	if (yucca_fc_adc_probed) {
+		unregister_kretprobe(&yucca_fc_adc_krp);
+		yucca_fc_adc_probed = false;
+	}
 	if (yucca_fc_pps_probed) {
 		unregister_kprobe(&yucca_fc_pps_kp);
 		yucca_fc_pps_probed = false;
@@ -3253,7 +3314,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "pps_req_orig_mv=%d\n"
 		   "pps_req_mv=%d\n"
 		   "pps_req_ma=%d\n"
-		   "pps_offset_cnt=%d\n",
+		   "pps_offset_cnt=%d\n"
+		   "vin_spoof=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -3292,7 +3354,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_pps_req_orig_mv),
 		   atomic_read(&yucca_fc_pps_req_mv),
 		   atomic_read(&yucca_fc_pps_req_ma),
-		   atomic_read(&yucca_fc_pps_offset_cnt));
+		   atomic_read(&yucca_fc_pps_offset_cnt),
+		   atomic_read(&yucca_fc_vin_spoof_mv));
 	return 0;
 }
 
@@ -3312,6 +3375,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
 			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
 	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 1000));
+	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 1000));
 	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
@@ -3395,6 +3459,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
+	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
+	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
@@ -3440,6 +3506,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
+	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
+	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
