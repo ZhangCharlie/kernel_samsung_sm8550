@@ -3056,6 +3056,38 @@ static void yucca_fc_fv_sync_work_fn(struct work_struct *work)
 				chg_name ? chg_name : "(null)");
 			atomic_set(&yucca_fc_fg_full_mv, -ENODEV);
 		} else {
+			/* max77705_set_float_voltage clamps the request to
+			 * pdata+0x14 (max float voltage, stock 4420) where
+			 * pdata = *(max77705 charger_data + 0x388). Raise
+			 * that ceiling to cfg first, else prop31=4480 is
+			 * clamped back to 4420. Validate current value is
+			 * in [4420,4500] before writing clamped cfg. */
+			struct power_supply *m_psy =
+				power_supply_get_by_name("max77705-charger");
+			if (m_psy) {
+				void *m_data = power_supply_get_drvdata(m_psy);
+				void *m_pdata = NULL;
+				int limit = 0, target =
+					yucca_fc_clamp_int(cfg_mv, 4420, 4500);
+				if (m_data && !IS_ERR(m_data) &&
+				    copy_from_kernel_nofault(&m_pdata,
+						(char *)m_data + 0x388,
+						sizeof(m_pdata)) == 0 &&
+				    m_pdata && !IS_ERR(m_pdata) &&
+				    copy_from_kernel_nofault(&limit,
+						(char *)m_pdata + 0x14, 4) == 0 &&
+				    limit >= 4420 && limit <= 4500) {
+					int wr = copy_to_kernel_nofault(
+						(char *)m_pdata + 0x14,
+						&target, 4);
+					pr_info("yucca_fast_charge: max77705 float limit %d->%d wr=%d\n",
+						limit, target, wr);
+				} else {
+					pr_warn("yucca_fast_charge: max77705 float limit not raised limit=%d\n",
+						limit);
+				}
+				power_supply_put(m_psy);
+			}
 			val.intval = cfg_mv;
 			r = power_supply_set_property(chg_psy,
 				POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val);
