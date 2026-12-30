@@ -114,7 +114,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, cushion-only from 65.0 C, no relief trip.
+ *   - CHG/DCHG IC: 62.0 C (raised from 59.0 C DTS), hyst 5.0 C, cushion from ic_cushion (default 65.0 C), relief trip at 70.0 C.
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -127,8 +127,8 @@
 #define YUCCA_FC_BAL_LRP_OFFSET  80   /* -8.0 C Balanced LRP relief */
 #define YUCCA_FC_BAL_IC_OFFSET   120  /* -12.0 C Balanced CHG/DCHG IC relief */
 #define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C Balanced BAT taper ceiling */
-#define YUCCA_FC_IC_HARD_LIMIT_BAL  620 /* 62.0 C Balanced CHG/DCHG IC limit (raised from 59.0 C) */
-#define YUCCA_FC_IC_HARD_LIMIT_FULL 620 /* 62.0 C Full Power CHG/DCHG IC limit (raised from 59.0 C DTS) */
+#define YUCCA_FC_IC_HARD_LIMIT_BAL  700 /* 70.0 C Balanced IC relief trip */
+#define YUCCA_FC_IC_HARD_LIMIT_FULL 700 /* 70.0 C Full IC relief trip */
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
 #define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief below 57.5 C */
@@ -1080,6 +1080,7 @@ struct yucca_fc_cfg {
 	int siop_lock;  /* 0 or 1 */
 	int dc_step;    /* 0 or 1: wired PPS DC step current unlock */
 	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
+	int ic_cushion; /* tenths of C, clamped to [500, 750], default 650 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1159,6 +1160,8 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->dc_step = val ? 1 : 0;
 		} else if (eq - start == 8 && memcmp(str + start, "wpc_step", 8) == 0) {
 			cfg->wpc_step = val ? 1 : 0;
+		} else if (eq - start == 10 && memcmp(str + start, "ic_cushion", 10) == 0) {
+			cfg->ic_cushion = yucca_fc_clamp_int(val, 500, 750);
 		}
 	}
 }
@@ -1704,6 +1707,7 @@ static bool yucca_fc_rewrite_siop_buf(char *buf, size_t count)
 static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
 static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
+static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static atomic_t yucca_fc_siop_lock = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_step = ATOMIC_INIT(1);
 static atomic_t yucca_fc_wpc_step = ATOMIC_INIT(1);
@@ -1790,16 +1794,16 @@ static int yucca_fc_ic_gov_update(int real_ic)
 	unsigned long now;
 	bool emergency;
 
-	if (tier == 0 && real_ic >= YUCCA_FC_IC_GOV_DOWN_C)
+	if (tier == 0 && real_ic >= atomic_read(&yucca_fc_ic_cushion_c))
 		next = 1;
-	else if (tier == 1 && real_ic <= YUCCA_FC_IC_GOV_UP_C)
+	else if (tier == 1 && real_ic <= atomic_read(&yucca_fc_ic_cushion_c) - 50)
 		next = 0;
 
 	if (next == tier)
 		return tier;
 
 	now = jiffies;
-	emergency = (next > tier && real_ic >= YUCCA_FC_IC_GOV_EMERG_C);
+	emergency = (next > tier && real_ic >= atomic_read(&yucca_fc_ic_cushion_c));
 	if (!emergency && atomic_read(&yucca_fc_ic_gov_has_ts)) {
 		unsigned long prev = (unsigned long)atomic_long_read(&yucca_fc_ic_gov_jiffies);
 
@@ -2565,7 +2569,9 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 			atomic_set(&yucca_fc_last_real_dchg, temp);
 		/* IC never relief-trips: >=65 C only engages ic_gov cushion.
 		 * BAT/LRP/WPC/USB channels still trip normally. */
-		tripped = atomic_read(&yucca_fc_trip_mask) != 0;
+		tripped = yucca_fc_trip_update(YUCCA_FC_TRIP_IC, temp,
+					       yucca_fc_ic_hard_limit(mode),
+					       YUCCA_FC_IC_HYST);
 		adj = is_charging
 			? yucca_fc_map_ic_v3(temp, mode, tripped)
 			: temp;
@@ -3014,6 +3020,7 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "dc_fv_lifted=%d\n"
 		   "charging=%d\n"
 		   "dc_ram_patched=%d\n"
+		   "ic_cushion=%d\n"
 		   "ic_gov_tier=%d\n"
 		   "ic_gov_cap_ma=%d\n"
 		   "ic_gov_rel_blocked=%d\n"
@@ -3045,6 +3052,7 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_dc_fv_lifted),
 		   atomic_read(&yucca_fc_charging),
 		   atomic_read(&yucca_fc_dc_ram_patched),
+		   atomic_read(&yucca_fc_ic_cushion_c),
 		   atomic_read(&yucca_fc_ic_gov_tier),
 		   atomic_read(&yucca_fc_ic_gov_cap_ma),
 		   atomic_read(&yucca_fc_ic_gov_rel_blocked),
@@ -3065,6 +3073,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_siop_lock, cfg->siop_lock);
 	atomic_set(&yucca_fc_dc_step, cfg->dc_step);
 	atomic_set(&yucca_fc_wpc_step, cfg->wpc_step);
+	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
 		int bat = atomic_read(&yucca_fc_last_real_temp);
@@ -3144,6 +3153,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 		cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 		cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
+		cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
@@ -3186,6 +3196,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 	cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 	cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
+		cfg.ic_cushion = atomic_read(&yucca_fc_ic_cushion_c);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
