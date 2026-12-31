@@ -1729,6 +1729,8 @@ static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_offset_cnt = ATOMIC_INIT(0);
+static atomic_t yucca_fc_pps_clamp_cap_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_pps_clamp_cnt = ATOMIC_INIT(0);
 static void *yucca_fc_fv_vote_ptr;
 static int yucca_fc_fv_vote_event = -1;
 static void yucca_fc_fv_sync_work_fn(struct work_struct *work);
@@ -2919,17 +2921,31 @@ static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	if (spoof > budget)
 		spoof = budget;
 	off = budget - spoof;
-	if (!atomic_read(&yucca_fc_enabled) || budget <= 0 ||
-	    mv < 8000 || mv > 11000 || ma < 3000 || ma > 6000) {
+	if (!atomic_read(&yucca_fc_enabled) ||
+	    mv < 7000 || mv > 11000 || ma < 3000 || ma > 6000) {
 		last_applied = 0;
 		atomic_set(&yucca_fc_pps_req_orig_mv, mv);
 		atomic_set(&yucca_fc_pps_req_mv, mv);
 		atomic_set(&yucca_fc_pps_req_ma, ma);
 		return 0;
 	}
-	applied = mv + off;
+	applied = mv + (budget > 0 ? off : 0);
 	if (applied > 11000)
 		applied = 11000;
+	/* Clamp request to 2*vbat+400mV: at low SOC the CC adjust loop
+	 * keeps stepping ta_vol up (iin below target, ichg reads 0),
+	 * vin leaves the 2:1 charge-pump tracking window and the IC
+	 * trips Invalid VIN, stops and restarts charging in a sawtooth.
+	 * Capping the request stops the climb before that window. */
+	{
+		int vbat = atomic_read(&yucca_fc_vbat_mv);
+		int cap = (vbat >= 3000 && vbat <= 5000) ? 2 * vbat + 400 : 0;
+		atomic_set(&yucca_fc_pps_clamp_cap_mv, cap);
+		if (cap > 0 && applied > cap) {
+			applied = cap;
+			atomic_inc(&yucca_fc_pps_clamp_cnt);
+		}
+	}
 	/* Slew-limit upward only: closed loop hunts when offset steps
 	 * instantly. Downward (offset reduced/off, loop lowering orig)
 	 * applies immediately so turning offset off recovers at once
@@ -3381,6 +3397,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "pps_req_mv=%d\n"
 		   "pps_req_ma=%d\n"
 		   "pps_offset_cnt=%d\n"
+		   "pps_clamp_cap_mv=%d\n"
+		   "pps_clamp_cnt=%d\n"
 		   "vin_spoof=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
@@ -3421,6 +3439,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_pps_req_mv),
 		   atomic_read(&yucca_fc_pps_req_ma),
 		   atomic_read(&yucca_fc_pps_offset_cnt),
+		   atomic_read(&yucca_fc_pps_clamp_cap_mv),
+		   atomic_read(&yucca_fc_pps_clamp_cnt),
 		   atomic_read(&yucca_fc_vin_spoof_mv));
 	return 0;
 }
