@@ -1087,7 +1087,7 @@ struct yucca_fc_cfg {
 	int dc_fv;      /* mV, clamped to [4420, 4500], default 4420 */
 	int pps_offset; /* mV added to PPS request, clamped [0,800], default 0 */
 	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,800], default 0, 0=off */
-	int pps_clamp;  /* 0 or 1: clamp PPS request to 2*vbat+400mV, default 1 */
+	int fcc_clamp;  /* mA: clamp FCC/iin target current, 0=off, [4000,9340], default 8000 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1176,8 +1176,8 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->pps_offset = yucca_fc_clamp_int(val, 0, 800);
 		} else if (eq - start == 9 && memcmp(str + start, "vin_spoof", 9) == 0) {
 			cfg->vin_spoof = yucca_fc_clamp_int(val, 0, 800);
-		} else if (eq - start == 9 && memcmp(str + start, "pps_clamp", 9) == 0) {
-			cfg->pps_clamp = val ? 1 : 0;
+		} else if (eq - start == 9 && memcmp(str + start, "fcc_clamp", 9) == 0) {
+			cfg->fcc_clamp = val <= 0 ? 0 : yucca_fc_clamp_int(val, 4000, 9340);
 		}
 	}
 }
@@ -1732,9 +1732,8 @@ static atomic_t yucca_fc_pps_req_orig_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_offset_cnt = ATOMIC_INIT(0);
-static atomic_t yucca_fc_pps_clamp = ATOMIC_INIT(1);
-static atomic_t yucca_fc_pps_clamp_cap_mv = ATOMIC_INIT(0);
-static atomic_t yucca_fc_pps_clamp_cnt = ATOMIC_INIT(0);
+static atomic_t yucca_fc_fcc_clamp_ma = ATOMIC_INIT(8000);
+static atomic_t yucca_fc_fcc_clamp_cnt = ATOMIC_INIT(0);
 static void *yucca_fc_fv_vote_ptr;
 static int yucca_fc_fv_vote_event = -1;
 static void yucca_fc_fv_sync_work_fn(struct work_struct *work);
@@ -2833,10 +2832,24 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 				atomic_set(&yucca_fc_ic_gov_cap_ma,
 					   (gov_tier && lifted < pre) ? lifted : 0);
 			}
+			{
+				int fc = atomic_read(&yucca_fc_fcc_clamp_ma);
+				if (fc > 0 && lifted > fc) {
+					lifted = fc;
+					atomic_inc(&yucca_fc_fcc_clamp_cnt);
+				}
+			}
 			if (lifted != val) {
 				regs->regs[3] = (u64)(s64)lifted;
 				if (lifted > val)
 					atomic_inc(&yucca_fc_dc_lifted);
+			}
+		} else {
+			int fc = atomic_read(&yucca_fc_fcc_clamp_ma);
+			if (fc > 0 && val > fc &&
+			    (is_dc_caller || atomic_read(&yucca_fc_dc_active))) {
+				regs->regs[3] = (u64)(s64)fc;
+				atomic_inc(&yucca_fc_fcc_clamp_cnt);
 			}
 		}
 		return 0;
@@ -2936,18 +2949,19 @@ static int yucca_fc_pps_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	applied = mv + (budget > 0 ? off : 0);
 	if (applied > 11000)
 		applied = 11000;
-	/* Clamp request to 2*vbat+400mV: at low SOC the CC adjust loop
-	 * keeps stepping ta_vol up (iin below target, ichg reads 0),
-	 * vin leaves the 2:1 charge-pump tracking window and the IC
-	 * trips Invalid VIN, stops and restarts charging in a sawtooth.
-	 * Capping the request stops the climb before that window. */
+	/* Clamp iin target current to fcc_clamp/2: FCC target 9340mA
+	 * (iin 4.67A) is unreachable through a lossy cable at low SOC,
+	 * so the CC adjust loop keeps stepping ta_vol up until vin
+	 * leaves the 2:1 tracking window and trips Invalid VIN.
+	 * Capping the current target to what the cable can carry
+	 * (default FCC 8000mA = iin 4000mA) lets the loop settle.
+	 * cfg fcc_clamp=0 disables (good 5A cable). */
 	{
-		int vbat = atomic_read(&yucca_fc_vbat_mv);
-		int cap = (atomic_read(&yucca_fc_pps_clamp) && vbat >= 3000 && vbat <= 5000) ? 2 * vbat + 400 : 0;
-		atomic_set(&yucca_fc_pps_clamp_cap_mv, cap);
-		if (cap > 0 && applied > cap) {
-			applied = cap;
-			atomic_inc(&yucca_fc_pps_clamp_cnt);
+		int fc = atomic_read(&yucca_fc_fcc_clamp_ma);
+		if (fc > 0 && ma > fc / 2) {
+			ma = fc / 2;
+			regs->regs[2] = (u64)(s64)ma;
+			atomic_inc(&yucca_fc_fcc_clamp_cnt);
 		}
 	}
 	/* Slew-limit upward only: closed loop hunts when offset steps
@@ -3401,9 +3415,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "pps_req_mv=%d\n"
 		   "pps_req_ma=%d\n"
 		   "pps_offset_cnt=%d\n"
-		   "pps_clamp=%d\n"
-		   "pps_clamp_cap_mv=%d\n"
-		   "pps_clamp_cnt=%d\n"
+		   "fcc_clamp_ma=%d\n"
+		   "fcc_clamp_cnt=%d\n"
 		   "vin_spoof=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
@@ -3444,9 +3457,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_pps_req_mv),
 		   atomic_read(&yucca_fc_pps_req_ma),
 		   atomic_read(&yucca_fc_pps_offset_cnt),
-		   atomic_read(&yucca_fc_pps_clamp),
-		   atomic_read(&yucca_fc_pps_clamp_cap_mv),
-		   atomic_read(&yucca_fc_pps_clamp_cnt),
+		   atomic_read(&yucca_fc_fcc_clamp_ma),
+		   atomic_read(&yucca_fc_fcc_clamp_cnt),
 		   atomic_read(&yucca_fc_vin_spoof_mv));
 	return 0;
 }
@@ -3468,7 +3480,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
 	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 800));
 	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 800));
-	atomic_set(&yucca_fc_pps_clamp, cfg->pps_clamp ? 1 : 0);
+	atomic_set(&yucca_fc_fcc_clamp_ma, cfg->fcc_clamp <= 0 ? 0 : yucca_fc_clamp_int(cfg->fcc_clamp, 4000, 9340));
 	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
@@ -3554,7 +3566,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
-	cfg.pps_clamp = atomic_read(&yucca_fc_pps_clamp);
+	cfg.fcc_clamp = atomic_read(&yucca_fc_fcc_clamp_ma);
 		if (memcmp(ctx->kbuf, "cfg", 3) == 0 && yucca_is_ascii_space(ctx->kbuf[3]))
 			yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		else
@@ -3604,7 +3616,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.dc_fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
-	cfg.pps_clamp = atomic_read(&yucca_fc_pps_clamp);
+	cfg.fcc_clamp = atomic_read(&yucca_fc_fcc_clamp_ma);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
