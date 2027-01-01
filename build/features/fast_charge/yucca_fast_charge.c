@@ -163,7 +163,9 @@ struct yucca_fc_dc_offsets {
 	int pdata_dc_cvol;
 	int pdata_dc_csoc;
 };
-#define YUCCA_FC_USB_HARD_LIMIT  470  /* 47.0 C USB port limit (unspoofed) */
+#define YUCCA_FC_USB_HARD_LIMIT  500  /* 50.0 C USB port limit default (unspoofed), cfg usb_limit */
+#define YUCCA_FC_USB_LIMIT_MIN   400  /* cfg usb_limit clamp 40.0 C */
+#define YUCCA_FC_USB_LIMIT_MAX   600  /* cfg usb_limit clamp 60.0 C */
 #define YUCCA_FC_USB_HYST        30   /* 3.0 C USB recovery hysteresis */
 #define YUCCA_FC_WPC_HARD_BONUS  40   /* +4.0 C WPC coil margin above hard_limit */
 #define YUCCA_FC_WPC_HARD_MAX    520  /* 52.0 C WPC coil absolute ceiling */
@@ -1088,6 +1090,7 @@ struct yucca_fc_cfg {
 	int pps_offset; /* mV added to PPS request, clamped [0,800], default 0 */
 	int vin_spoof;  /* mV subtracted from pca9481 vin ADC read, [0,800], default 0, 0=off */
 	int fcc_clamp;  /* mA: clamp FCC/iin target current, 0=off, [4000,9340], default 8000 */
+	int usb_limit;  /* tenths of C: USB port relief trip, [400,600], default 500 */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1178,6 +1181,9 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->vin_spoof = yucca_fc_clamp_int(val, 0, 800);
 		} else if (eq - start == 9 && memcmp(str + start, "fcc_clamp", 9) == 0) {
 			cfg->fcc_clamp = val <= 0 ? 0 : yucca_fc_clamp_int(val, 4000, 9340);
+		} else if (eq - start == 9 && memcmp(str + start, "usb_limit", 9) == 0) {
+			cfg->usb_limit = yucca_fc_clamp_int(val,
+					YUCCA_FC_USB_LIMIT_MIN, YUCCA_FC_USB_LIMIT_MAX);
 		}
 	}
 }
@@ -1733,6 +1739,7 @@ static atomic_t yucca_fc_pps_req_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_req_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_pps_offset_cnt = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fcc_clamp_ma = ATOMIC_INIT(8000);
+static atomic_t yucca_fc_usb_limit_c = ATOMIC_INIT(YUCCA_FC_USB_HARD_LIMIT);
 static atomic_t yucca_fc_fcc_clamp_cnt = ATOMIC_INIT(0);
 static void *yucca_fc_fv_vote_ptr;
 static int yucca_fc_fv_vote_event = -1;
@@ -2619,7 +2626,7 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	case YUCCA_FC_CH_USB:
 		atomic_set(&yucca_fc_last_real_usb, temp);
 		tripped = yucca_fc_trip_update(YUCCA_FC_TRIP_USB, temp,
-					       YUCCA_FC_USB_HARD_LIMIT,
+					       atomic_read(&yucca_fc_usb_limit_c),
 					       YUCCA_FC_USB_HYST);
 		if ((tripped ? 1 : 0) != prev_trip) {
 			pr_info("yucca_fast_charge: usb trip=%d mask=0x%x (real_usb=%d)\n",
@@ -3417,7 +3424,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "pps_offset_cnt=%d\n"
 		   "fcc_clamp_ma=%d\n"
 		   "fcc_clamp_cnt=%d\n"
-		   "vin_spoof=%d\n",
+		   "vin_spoof=%d\n"
+		   "usb_limit=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -3459,7 +3467,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_pps_offset_cnt),
 		   atomic_read(&yucca_fc_fcc_clamp_ma),
 		   atomic_read(&yucca_fc_fcc_clamp_cnt),
-		   atomic_read(&yucca_fc_vin_spoof_mv));
+		   atomic_read(&yucca_fc_vin_spoof_mv),
+		   atomic_read(&yucca_fc_usb_limit_c));
 	return 0;
 }
 
@@ -3481,6 +3490,8 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 800));
 	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 800));
 	atomic_set(&yucca_fc_fcc_clamp_ma, cfg->fcc_clamp <= 0 ? 0 : yucca_fc_clamp_int(cfg->fcc_clamp, 4000, 9340));
+	atomic_set(&yucca_fc_usb_limit_c, yucca_fc_clamp_int(cfg->usb_limit,
+			YUCCA_FC_USB_LIMIT_MIN, YUCCA_FC_USB_LIMIT_MAX));
 	schedule_work(&yucca_fc_fv_sync_work);
 	/* Re-evaluate BAT/LRP/WPC/IC trip bits against new config immediately */
 	{
@@ -3498,6 +3509,14 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 			yucca_fc_trip_update(YUCCA_FC_TRIP_WPC, wpc,
 					     yucca_fc_wpc_limit(cfg->hard_limit),
 					     YUCCA_FC_WPC_HYST);
+		{
+			int usb = atomic_read(&yucca_fc_last_real_usb);
+
+			if (usb > 0)
+				yucca_fc_trip_update(YUCCA_FC_TRIP_USB, usb,
+						     atomic_read(&yucca_fc_usb_limit_c),
+						     YUCCA_FC_USB_HYST);
+		}
 	}
 }
 
@@ -3567,6 +3586,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 	cfg.fcc_clamp = atomic_read(&yucca_fc_fcc_clamp_ma);
+	cfg.usb_limit = atomic_read(&yucca_fc_usb_limit_c);
 		if (memcmp(ctx->kbuf, "cfg", 3) == 0 && yucca_is_ascii_space(ctx->kbuf[3]))
 			yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		else
@@ -3617,6 +3637,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.pps_offset = atomic_read(&yucca_fc_pps_offset_mv);
 	cfg.vin_spoof = atomic_read(&yucca_fc_vin_spoof_mv);
 	cfg.fcc_clamp = atomic_read(&yucca_fc_fcc_clamp_ma);
+	cfg.usb_limit = atomic_read(&yucca_fc_usb_limit_c);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
