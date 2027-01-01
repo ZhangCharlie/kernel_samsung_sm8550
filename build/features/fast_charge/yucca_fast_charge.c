@@ -132,7 +132,7 @@
 #define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C Balanced BAT taper ceiling */
 #define YUCCA_FC_IC_HARD_LIMIT_BAL  700 /* 70.0 C Balanced IC relief trip */
 #define YUCCA_FC_IC_HARD_LIMIT_FULL 700 /* 70.0 C Full IC relief trip */
-#define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
+#define YUCCA_FC_IC_HYST         100  /* relief=cushion+5C, release=cushion-5C */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
 #define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief below 57.5 C */
 #define YUCCA_FC_IC_GOV_DOWN_C   650   /* 65.0 C: cushion engages, no relief trip at any IC temp */
@@ -1325,11 +1325,11 @@ static int yucca_fc_map_bat_v3(int temp, int mode, int hard_limit, bool tripped)
 	return yucca_fc_map_smooth(temp, YUCCA_FC_BAL_TEMP_OFFSET, hard_limit, taper_hi);
 }
 
+static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
 static int yucca_fc_ic_hard_limit(int mode)
 {
-	return (mode == YUCCA_FC_MODE_FULL)
-		? YUCCA_FC_IC_HARD_LIMIT_FULL
-		: YUCCA_FC_IC_HARD_LIMIT_BAL;
+	(void)mode;
+	return atomic_read(&yucca_fc_ic_cushion_c) + 50; /* relief = cushion+5C */
 }
 
 static int yucca_fc_map_ic_v3(int temp, int mode, bool tripped)
@@ -1345,11 +1345,11 @@ static int yucca_fc_map_ic_v3(int temp, int mode, bool tripped)
 			return YUCCA_FC_FULL_CLAMP_TEMP;
 		return YUCCA_FC_FULL_CLAMP_TEMP +
 		       ((temp - YUCCA_FC_IC_CLAMP_HI_FULL) *
-			(YUCCA_FC_IC_HARD_LIMIT_FULL - YUCCA_FC_FULL_CLAMP_TEMP)) /
-		       (YUCCA_FC_IC_HARD_LIMIT_FULL - YUCCA_FC_IC_CLAMP_HI_FULL);
+			(taper_hi - YUCCA_FC_FULL_CLAMP_TEMP)) /
+		       (taper_hi - YUCCA_FC_IC_CLAMP_HI_FULL);
 	}
 	return yucca_fc_map_smooth(temp, YUCCA_FC_BAL_IC_OFFSET,
-				   YUCCA_FC_IC_CLAMP_HI_BAL, YUCCA_FC_IC_HARD_LIMIT_BAL);
+				   YUCCA_FC_IC_CLAMP_HI_BAL, taper_hi);
 }
 
 /*
@@ -1709,7 +1709,7 @@ static bool yucca_fc_rewrite_siop_buf(char *buf, size_t count)
 static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
 static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
-static atomic_t yucca_fc_ic_cushion_c = ATOMIC_INIT(YUCCA_FC_IC_GOV_DOWN_C);
+/* yucca_fc_ic_cushion_c forward-declared above; init in module init */
 static atomic_t yucca_fc_dc_fv_cfg_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_CFG_DEF_MV);
 static atomic_t yucca_fc_fg_full_mv = ATOMIC_INIT(0);
 static atomic_t yucca_fc_fv_sync_ret = ATOMIC_INIT(-999);
@@ -3382,6 +3382,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "ic_gov_tier=%d\n"
 		   "ic_gov_on_c=%d\n"
 		   "ic_gov_off_c=%d\n"
+		   "ic_relief_c=%d\n"
+		   "ic_release_c=%d\n"
 		   "ic_gov_cap_ma=%d\n"
 		   "ic_gov_rel_blocked=%d\n"
 		   "ibat_ma=%d\n"
@@ -3426,6 +3428,10 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_ic_cushion_c),
 		   atomic_read(&yucca_fc_ic_gov_tier),
 		   atomic_read(&yucca_fc_ic_cushion_c),
+		   atomic_read(&yucca_fc_ic_cushion_c) - 50,
+		   atomic_read(&yucca_fc_ic_cushion_c) + 50,
+		   atomic_read(&yucca_fc_ic_cushion_c) - 50,
+		   atomic_read(&yucca_fc_ic_cushion_c) + 50,
 		   atomic_read(&yucca_fc_ic_cushion_c) - 50,
 		   atomic_read(&yucca_fc_ic_gov_cap_ma),
 		   atomic_read(&yucca_fc_ic_gov_rel_blocked),
