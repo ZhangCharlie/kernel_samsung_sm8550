@@ -3567,10 +3567,17 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 
-	/* Live config update ("cfg mode=... hard_limit=... siop_lock=...") when already active. */
+	/*
+	 * Live config update ("cfg mode=... hard_limit=... siop_lock=...").
+	 * Pre-activation only the explicit "cfg " prefix is stashed; a bare
+	 * '=' write must fall through to activation below, because the
+	 * activation payload itself contains '=' (license + mode=...).
+	 * Stashing bare '=' writes swallowed the license and enabled
+	 * never turned on. Bare key=value stays a cfg update once active.
+	 */
 	if ((trimmed_len >= 4 && memcmp(ctx->kbuf, "cfg", 3) == 0 &&
 	     yucca_is_ascii_space(ctx->kbuf[3])) ||
-	    strchr(ctx->kbuf, '=')) {
+	    (atomic_read(&yucca_fc_enabled) && strchr(ctx->kbuf, '='))) {
 		cfg.mode = atomic_read(&yucca_fc_mode);
 		cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
