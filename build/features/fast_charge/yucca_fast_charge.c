@@ -1227,9 +1227,10 @@ static int yucca_fc_lift_dc_step_ma_v3(int value_ma, int mode, bool tripped,
 }
 
 /*
- * Single wide-hysteresis IC thermal safety cushion (56.0 C down / 50.0 C up, 60s dwell).
+ * Single wide-hysteresis IC thermal safety cushion: engages at ic_cushion
+ * (default 65.0 C), releases at ic_cushion-50 (default 60.0 C), 60s dwell.
  * Keeps normal 45W charging flat while trimming IC I^2R heat (~33% reduction) before
- * the 62.0 C hard cutoff. Covers Step-0 (e.g. 9340 mA) as well as lifted steps, while
+ * the 70.0 C relief trip. Covers Step-0 (e.g. 9340 mA) as well as lifted steps, while
  * never reducing final CV trickle (<2800 mA).
  */
 static int yucca_fc_apply_ic_governor_tier_ma(int target_ma, int tier)
@@ -1258,26 +1259,6 @@ static int yucca_fc_normalize_psy_vbat_mv(int raw)
 	if (raw > 100000)
 		return raw / 1000; /* uV -> mV */
 	return raw;
-}
-
-/*
- * Release gating for the IC cushion: raising FCC back up forces pca9481 through
- * ADJUST_CC (temporary 4.2 A drop). Only allow release when the cushion is actively
- * limiting current (ibat >= 95% of cap), battery is still well below CV float voltage,
- * and cached telemetry is fresh.
- */
-static bool yucca_fc_ic_gov_release_eligible(int cap_ma, bool ibat_valid, bool fresh,
-					     int ibat_ma, int vbat_mv, int fv_mv)
-{
-	if (cap_ma <= 0)
-		return true; /* cushion is not actually limiting: release is a no-op */
-	if (!ibat_valid || !fresh)
-		return false;
-	if (ibat_ma <= 0 || ibat_ma > YUCCA_FC_DC_MAX_SAFE_MA)
-		return false;
-	if (fv_mv > 0 && vbat_mv >= fv_mv - YUCCA_FC_IC_GOV_CV_MV)
-		return false; /* at/near CV: raising FCC gains nothing, only forces ADJUST_CC */
-	return ibat_ma * 100 >= cap_ma * YUCCA_FC_IC_GOV_REL_PCT;
 }
 
 static int yucca_fc_lift_dc_fv_mv_v3(int value_mv, int mode, bool tripped, int dt_fv_mv)
@@ -1810,21 +1791,6 @@ static void yucca_fc_ic_gov_reset(void)
 }
 
 /* Called only from kprobe context: atomics only, never sleeps. */
-static bool yucca_fc_ic_gov_release_ok(void)
-{
-	int cap = atomic_read(&yucca_fc_ic_gov_cap_ma);
-	int fv = atomic_read(&yucca_fc_dc_fv_cfg_mv);
-	bool valid = atomic_read(&yucca_fc_ibat_valid) != 0;
-	unsigned long ts = (unsigned long)atomic_long_read(&yucca_fc_ibat_jiffies);
-	bool fresh = valid && !time_after(jiffies, ts + msecs_to_jiffies(YUCCA_FC_IBAT_FRESH_MS));
-
-	return yucca_fc_ic_gov_release_eligible(
-		cap, valid, fresh,
-		atomic_read(&yucca_fc_ibat_ma),
-		atomic_read(&yucca_fc_vbat_mv),
-		fv);
-}
-
 static int yucca_fc_ic_gov_update(int real_ic)
 {
 	int tier = atomic_read(&yucca_fc_ic_gov_tier) ? 1 : 0;
@@ -1849,10 +1815,13 @@ static int yucca_fc_ic_gov_update(int real_ic)
 			return tier;
 	}
 
-	if (next < tier && !yucca_fc_ic_gov_release_ok()) {
-		atomic_inc(&yucca_fc_ic_gov_rel_blocked);
-		return tier;
-	}
+	/* Release is purely thermal: once real_ic falls to ic_cushion-50
+	 * (60.0 C at the 65.0 C default) the cap must come off after the
+	 * dwell, even if ibat is below 95% of cap or vbat is near CV.
+	 * Gating release on ibat/CV held tier=1 down to 53 C on device
+	 * (2027-01-01 record: engaged 65.4 C, released 53.0 C), which
+	 * looked like a 55 C engage threshold. Dwell still prevents
+	 * engage/release flapping and repeated ADJUST_CC. */
 
 	atomic_set(&yucca_fc_ic_gov_tier, next);
 	atomic_long_set(&yucca_fc_ic_gov_jiffies, (long)now);
@@ -3411,6 +3380,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "dc_ram_patched=%d\n"
 		   "ic_cushion=%d\n"
 		   "ic_gov_tier=%d\n"
+		   "ic_gov_on_c=%d\n"
+		   "ic_gov_off_c=%d\n"
 		   "ic_gov_cap_ma=%d\n"
 		   "ic_gov_rel_blocked=%d\n"
 		   "ibat_ma=%d\n"
@@ -3454,6 +3425,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_dc_ram_patched),
 		   atomic_read(&yucca_fc_ic_cushion_c),
 		   atomic_read(&yucca_fc_ic_gov_tier),
+		   atomic_read(&yucca_fc_ic_cushion_c),
+		   atomic_read(&yucca_fc_ic_cushion_c) - 50,
 		   atomic_read(&yucca_fc_ic_gov_cap_ma),
 		   atomic_read(&yucca_fc_ic_gov_rel_blocked),
 		   atomic_read(&yucca_fc_ibat_ma),
