@@ -3477,6 +3477,32 @@ static int yucca_fc_stat_open(struct inode *inode, struct file *file)
 	return single_open(file, yucca_fc_stat_show, NULL);
 }
 
+/*
+ * Stash cfg values into atomics only, no side effects. Used when a cfg
+ * write arrives before Yucca activation (enabled=0): the boot module/App
+ * may write minutes before YuccaSettings activates, and rejecting with
+ * -EACCES silently dropped non-default values (dc_fv=4480 lost at boot,
+ * read back 4420). Activation reads atomics as cfg base and runs the
+ * full apply, so stashed values take effect then. Feature hooks all
+ * gate on yucca_fc_enabled, so stashing does not bypass activation.
+ */
+static void yucca_fc_stash_cfg(const struct yucca_fc_cfg *cfg)
+{
+	atomic_set(&yucca_fc_mode, cfg->mode);
+	atomic_set(&yucca_fc_hard_limit, cfg->hard_limit);
+	atomic_set(&yucca_fc_siop_lock, cfg->siop_lock);
+	atomic_set(&yucca_fc_dc_step, cfg->dc_step);
+	atomic_set(&yucca_fc_wpc_step, cfg->wpc_step);
+	atomic_set(&yucca_fc_ic_cushion_c, yucca_fc_clamp_int(cfg->ic_cushion, 500, 750));
+	atomic_set(&yucca_fc_dc_fv_cfg_mv, yucca_fc_clamp_int(cfg->dc_fv,
+			YUCCA_FC_DC_FV_CFG_MIN_MV, YUCCA_FC_DC_FV_MAX_MV));
+	atomic_set(&yucca_fc_pps_offset_mv, yucca_fc_clamp_int(cfg->pps_offset, 0, 800));
+	atomic_set(&yucca_fc_vin_spoof_mv, yucca_fc_clamp_int(cfg->vin_spoof, 0, 800));
+	atomic_set(&yucca_fc_fcc_clamp_ma, cfg->fcc_clamp <= 0 ? 0 : yucca_fc_clamp_int(cfg->fcc_clamp, 4000, 9340));
+	atomic_set(&yucca_fc_usb_limit_c, yucca_fc_clamp_int(cfg->usb_limit,
+			YUCCA_FC_USB_LIMIT_MIN, YUCCA_FC_USB_LIMIT_MAX));
+}
+
 static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 {
 	atomic_set(&yucca_fc_mode, cfg->mode);
@@ -3571,11 +3597,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	/* Live config update ("cfg mode=... hard_limit=... siop_lock=...") when already active. */
 	if ((trimmed_len >= 4 && memcmp(ctx->kbuf, "cfg", 3) == 0 &&
 	     yucca_is_ascii_space(ctx->kbuf[3])) ||
-	    (atomic_read(&yucca_fc_enabled) && strchr(ctx->kbuf, '='))) {
-		if (!atomic_read(&yucca_fc_enabled)) {
-			ret = -EACCES;
-			goto out;
-		}
+	    strchr(ctx->kbuf, '=')) {
 		cfg.mode = atomic_read(&yucca_fc_mode);
 		cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
@@ -3591,6 +3613,12 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 			yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		else
 			yucca_fc_parse_cfg_tokens(ctx->kbuf, trimmed_len, &cfg);
+		if (!atomic_read(&yucca_fc_enabled)) {
+			yucca_fc_stash_cfg(&cfg);
+			pr_info("yucca_fast_charge: cfg stashed pre-activation dc_fv=%d ic_cushion=%d fcc_clamp=%d usb_limit=%d\n",
+				cfg.dc_fv, cfg.ic_cushion, cfg.fcc_clamp, cfg.usb_limit);
+			goto out;
+		}
 		yucca_fc_apply_cfg(&cfg);
 		yucca_fc_dc_ram_sync(true);
 		yucca_fc_qi2_mpp_set(cfg.wpc_step != 0);
